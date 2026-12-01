@@ -30,7 +30,7 @@
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr COLORREF transparentColor = RGB(255, 0, 255);
-constexpr wchar_t version[] = L"0.5.0";
+constexpr wchar_t version[] = L"0.6.0";
 bool helpVisible = false;
 constexpr wchar_t title[] = L"kbddnd";
 std::vector<std::wstring> paths;
@@ -38,8 +38,18 @@ std::wstring fileSummary;
 std::vector<HWND> targets;
 size_t selected = 0;
 HWND overlay;
+bool taskMode = false;
+HWND launchWindow = nullptr;
+DWORD launchPid = 0;
+HWND enterTarget = nullptr;
+DWORD enterPid = 0;
+ComPtr<IVirtualDesktopManager> virtualDesktops;
+std::vector<HWND> taskOrder;
 bool dropping = false;
 bool enterPressedHere = false;
+// Exit codes: 0 = sent or switched, 1 = error, 2 = canceled.
+constexpr int exitSent = 0, exitError = 1, exitCanceled = 2;
+int exitCode = exitCanceled;
 
 enum class Mode { window, part, position };
 Mode mode = Mode::window;
@@ -120,6 +130,20 @@ void chooseDirection(HWND root, int dx, int dy) {
     partIndex = next;
 }
 
+bool previewRect(HWND w, RECT& r) {
+    if (!taskMode || !IsIconic(w)) return GetWindowRect(w, &r) != FALSE;
+    WINDOWPLACEMENT place{};
+    place.length = sizeof(place);
+    MONITORINFO monitor{sizeof(monitor), {}, {}, 0};
+    if (!GetWindowPlacement(w, &place) ||
+        !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+    r = place.rcNormalPosition;
+    if (!(GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+        OffsetRect(&r, monitor.rcWork.left - monitor.rcMonitor.left, monitor.rcWork.top - monitor.rcMonitor.top);
+    if (place.flags & WPF_RESTORETOMAXIMIZED) r = monitor.rcWork;
+    return !IsRectEmpty(&r) && MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+}
+
 // Keep DWM content below the selector's GDI markers and above the dimmed desktop.
 struct WindowPreview {
     HWND shade = nullptr;
@@ -153,10 +177,15 @@ struct WindowPreview {
     void update(HWND target) {
         if (!shade || !surface) return;
         RECT r{};
-        if (target && !GetWindowRect(target, &r)) target = nullptr;
+        if (target && !previewRect(target, r)) target = nullptr;
+        if (taskMode && !IsWindowVisible(shade))
+            SetWindowPos(shade, overlay, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         if (target == source && EqualRect(&bounds, &r)) return;
         if (target != source) {
-            hide();
+            if (thumbnail) DwmUnregisterThumbnail(thumbnail);
+            thumbnail = nullptr;
+            ShowWindow(surface, SW_HIDE);
+            if (!taskMode) ShowWindow(shade, SW_HIDE);
             source = target;
             if (!target) return;
             if (FAILED(DwmRegisterThumbnail(surface, target, &thumbnail))) {
@@ -168,7 +197,7 @@ struct WindowPreview {
         if (!thumbnail) return;
         SIZE size{};
         RECT frame{};
-        if (SUCCEEDED(DwmQueryThumbnailSourceSize(thumbnail, &size)) &&
+        if (!IsIconic(target) && SUCCEEDED(DwmQueryThumbnailSourceSize(thumbnail, &size)) &&
             SUCCEEDED(DwmGetWindowAttribute(target, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) &&
             frame.right - frame.left == size.cx && frame.bottom - frame.top == size.cy)
             r = frame;
@@ -180,7 +209,8 @@ struct WindowPreview {
         if (FAILED(DwmUpdateThumbnailProperties(thumbnail, &props))) {
             hide();
             source = target;
-            GetWindowRect(target, &bounds);
+            previewRect(target, bounds);
+            if (taskMode) SetWindowPos(shade, overlay, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             return;
         }
         SetWindowPos(shade, overlay, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -303,41 +333,84 @@ std::wstring windowName(HWND w) {
     return name.empty() ? windowClass(w) : name;
 }
 
-bool matchesWindow(HWND w) {
-    if (searchText.empty() || windowSearch.matches(windowName(w))) return true;
+std::wstring owningExecutable(HWND w) {
     DWORD pid = 0;
     GetWindowThreadProcessId(w, &pid);
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return false;
+    if (!process) return {};
     wchar_t path[32768];
     DWORD length = ARRAYSIZE(path);
     bool ok = QueryFullProcessImageNameW(process, 0, path, &length) != FALSE;
     CloseHandle(process);
-    return ok && windowSearch.matches(std::filesystem::path(path).stem().wstring());
+    return ok ? std::filesystem::path(path).filename().wstring() : std::wstring{};
+}
+
+std::wstring executableName(HWND w) {
+    auto name = owningExecutable(w);
+    if (taskMode && _wcsicmp(name.c_str(), L"ApplicationFrameHost.exe") == 0) {
+        EnumChildWindows(w, [](HWND child, LPARAM arg) -> BOOL {
+            if (windowClass(child) == L"Windows.UI.Core.CoreWindow") {
+                auto app = owningExecutable(child);
+                if (!app.empty()) {
+                    *reinterpret_cast<std::wstring*>(arg) = app;
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&name));
+    }
+    return name;
+}
+
+bool matchesWindow(HWND w) {
+    if (searchText.empty() || windowSearch.matches(windowName(w))) return true;
+    auto exe = executableName(w);
+    return windowSearch.matches(taskMode ? exe : std::filesystem::path(exe).stem().wstring());
+}
+
+bool taskCandidate(HWND w) {
+    if (w == overlay || w == preview.shade || w == preview.surface || w == GetShellWindow() ||
+        !IsWindowVisible(w)) return false;
+    auto cls = windowClass(w);
+    if (cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd" || cls == L"tooltips_class32" ||
+        cls == L"WorkerW" || cls == L"Progman") return false;
+    auto ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+    if (!(ex & WS_EX_APPWINDOW) && ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) || GetWindow(w, GW_OWNER)))
+        return false;
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    BOOL current = TRUE;
+    return !cloaked && !(virtualDesktops &&
+        SUCCEEDED(virtualDesktops->IsWindowOnCurrentVirtualDesktop(w, &current)) && !current);
 }
 
 // Keep existing candidates in display order even if their Z-order changes.
-void updateTargets(const std::vector<HWND>& found) {
-    HWND previous = targets.empty() ? nullptr : targets[selected];
-    targets.erase(std::remove_if(targets.begin(), targets.end(), [&](HWND w) {
+void updateOrder(std::vector<HWND>& order, const std::vector<HWND>& found) {
+    order.erase(std::remove_if(order.begin(), order.end(), [&](HWND w) {
         return std::find(found.begin(), found.end(), w) == found.end();
-    }), targets.end());
+    }), order.end());
     for (HWND w : found) {
-        if (std::find(targets.begin(), targets.end(), w) == targets.end())
-            targets.push_back(w);
+        if (std::find(order.begin(), order.end(), w) == order.end())
+            order.push_back(w);
     }
-    auto pos = std::find(targets.begin(), targets.end(), previous);
-    selected = pos == targets.end() ? 0 : static_cast<size_t>(pos - targets.begin());
 }
 
 void refresh() {
+    HWND previous = targets.empty() ? nullptr : targets[selected];
     std::vector<HWND> found;
     EnumWindows([](HWND w, LPARAM arg) -> BOOL {
-        if (candidate(w) && matchesWindow(w))
+        if (taskMode ? taskCandidate(w) : candidate(w) && matchesWindow(w))
             reinterpret_cast<std::vector<HWND>*>(arg)->push_back(w);
         return TRUE;
     }, reinterpret_cast<LPARAM>(&found));
-    updateTargets(found);
+    if (taskMode) {
+        updateOrder(taskOrder, found);
+        targets.clear();
+        for (HWND w : taskOrder)
+            if (matchesWindow(w)) targets.push_back(w);
+    } else updateOrder(targets, found);
+    auto pos = std::find(targets.begin(), targets.end(), previous);
+    selected = pos == targets.end() ? 0 : static_cast<size_t>(pos - targets.begin());
 }
 
 void paint(HWND w) {
@@ -351,8 +424,15 @@ void paint(HWND w) {
     FillRect(dc, &canvas, fill);
     RECT r{};
     std::wstring label = L"No matching windows";
-    std::wstring badge = L"Window (" + std::to_wstring(targets.empty() ? 0 : selected + 1) + L"/" + std::to_wstring(targets.size()) + L")";
-    if (!targets.empty() && GetWindowRect(targets[selected], &r)) {
+    std::wstring badge = (taskMode ? L"Task (" : L"Window (") + std::to_wstring(targets.empty() ? 0 : selected + 1) + L"/" + std::to_wstring(targets.size()) + L")";
+    if (!targets.empty()) {
+        HWND target = targets[selected];
+        label = L"[" + windowName(target) + L"]";
+        if (taskMode && (IsIconic(target) || !preview.thumbnail))
+            label += L"  " + executableName(target);
+        if (taskMode && IsIconic(target)) label += L"  [Minimized]";
+    }
+    if (!targets.empty() && previewRect(targets[selected], r)) {
         MapWindowPoints(nullptr, w, reinterpret_cast<POINT*>(&r), 2);
         HBRUSH brush = CreateSolidBrush(RGB(0, 220, 255));
         for (int i = 0; i < 4; ++i) {
@@ -360,9 +440,8 @@ void paint(HWND w) {
             InflateRect(&r, -1, -1);
         }
         DeleteObject(brush);
-        label = L"[" + windowName(targets[selected]) + L"]";
     }
-    if (!targets.empty()) {
+    if (!taskMode && !targets.empty()) {
         HWND root = targets[selected];
         if (mode == Mode::part) {
             HWND part = parts[partIndex];
@@ -405,7 +484,7 @@ void paint(HWND w) {
     std::wstring guide;
     if (helpVisible) {
         if (mode == Mode::window) {
-            guide = L"Keys: Left/Right select window    Tab select part    Enter drop    ";
+            guide = taskMode ? L"Keys: Left/Shift+Tab previous    Right/Tab next    Enter switch    " : L"Keys: Left/Right select window    Tab select part    Enter drop    ";
             if (searching) guide += L"Ctrl+U/K clear search    ";
             guide += L"Esc quit";
         } else if (mode == Mode::part) {
@@ -422,9 +501,9 @@ void paint(HWND w) {
     MapWindowPoints(nullptr, w, reinterpret_cast<POINT*>(&panel), 2);
     InflateRect(&panel, -16, -16);
     LONG bottom = panel.bottom;
-    panel.bottom = panel.top + 48 + 32 + (searching ? 32 : 0) + (helpVisible || !notice.empty() ? 32 : 0);
+    panel.bottom = panel.top + 48 + (taskMode ? 0 : 32) + (searching ? 32 : 0) + (helpVisible || !notice.empty() ? 32 : 0);
     POINT marker{};
-    if (!targets.empty() && aim(targets[selected], marker) && ScreenToClient(w, &marker) && PtInRect(&panel, marker))
+    if (!taskMode && !targets.empty() && aim(targets[selected], marker) && ScreenToClient(w, &marker) && PtInRect(&panel, marker))
         OffsetRect(&panel, 0, bottom - panel.bottom);
     RECT bar = panel;
     bar.bottom = bar.top + 48;
@@ -451,16 +530,18 @@ void paint(HWND w) {
     DrawTextW(dc, label.c_str(), -1, &center, flags | DT_CENTER);
     InflateRect(&right, -6, 0);
     DrawTextW(dc, keys.c_str(), -1, &right, flags | DT_RIGHT);
-    RECT files = panel;
-    files.top = bar.bottom;
-    files.bottom = files.top + 32;
-    SetDCBrushColor(dc, RGB(224, 238, 248));
-    FillRect(dc, &files, fill);
-    InflateRect(&files, -8, 0);
-    SetTextColor(dc, RGB(18, 43, 64));
-    DrawTextW(dc, fileSummary.c_str(), -1, &files, flags | DT_LEFT);
     RECT row = panel;
-    row.top = files.bottom;
+    row.top = bar.bottom;
+    if (!taskMode) {
+        RECT files = row;
+        files.bottom = files.top + 32;
+        SetDCBrushColor(dc, RGB(224, 238, 248));
+        FillRect(dc, &files, fill);
+        InflateRect(&files, -8, 0);
+        SetTextColor(dc, RGB(18, 43, 64));
+        DrawTextW(dc, fileSummary.c_str(), -1, &files, flags | DT_LEFT);
+        row.top = files.bottom;
+    }
     if (searching) {
         row.bottom = row.top + 32;
         SetDCBrushColor(dc, RGB(18, 52, 82));
@@ -631,6 +712,7 @@ std::wstring deliver(HWND target, POINT center, HWND expectedPart) {
 // Explorer can activate the taskbar during a drag or just after OLE unwinds.
 constexpr UINT_PTR focusTimer = 1;
 constexpr UINT_PTR previewTimer = 2;
+constexpr UINT_PTR taskListTimer = 3;
 HWND rejectedTarget = nullptr;
 HWND taskbarPreview = nullptr;
 ULONGLONG restoreUntil = 0;
@@ -676,15 +758,19 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM key, LPARAM lp) {
     case WM_PAINT: paint(w); return 0;
     case WM_TIMER:
         if (key == focusTimer) restoreSelectorFocus(w);
+        if (key == taskListTimer) {
+            refresh();
+            InvalidateRect(w, nullptr, FALSE);
+        }
         if (key == previewTimer && !dropping && !targets.empty()) {
             HWND target = targets[selected];
             RECT r{};
-            if (!candidate(target)) {
+            if (!(taskMode ? taskCandidate(target) : candidate(target))) {
                 mode = Mode::window;
                 parts.clear();
                 refresh();
                 InvalidateRect(w, nullptr, FALSE);
-            } else if (preview.surface && preview.shade && GetWindowRect(target, &r) && !EqualRect(&r, &preview.bounds)) {
+            } else if (preview.surface && preview.shade && previewRect(target, r) && !EqualRect(&r, &preview.bounds)) {
                 InvalidateRect(w, nullptr, FALSE);
             }
         }
@@ -724,12 +810,30 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM key, LPARAM lp) {
             return 0;
         }
         // Ignore repeats from an Enter press that began in the launching console.
-        if (key == VK_RETURN && !(lp & (1L << 30))) enterPressedHere = true;
+        if (key == VK_RETURN && !(lp & (1L << 30))) {
+            enterPressedHere = true;
+            enterTarget = targets.empty() ? nullptr : targets[selected];
+            enterPid = 0;
+            if (taskMode && enterTarget) GetWindowThreadProcessId(enterTarget, &enterPid);
+        }
         if (key == VK_RETURN) return 0;
         if ((key == VK_ESCAPE || key == VK_TAB) && (lp & (1L << 30))) return 0;
+        if (taskMode && key == VK_TAB) {
+            refresh();
+            if (!targets.empty())
+                selected = (selected + (GetKeyState(VK_SHIFT) < 0 ? targets.size()-1 : 1)) % targets.size();
+            InvalidateRect(w, nullptr, FALSE);
+            return 0;
+        }
         if (key == VK_ESCAPE || (key == VK_TAB && GetKeyState(VK_SHIFT) < 0)) {
             if (mode == Mode::window) {
-                if (key == VK_ESCAPE) DestroyWindow(w);
+                if (key == VK_ESCAPE) {
+                    DWORD pid = 0;
+                    if (launchWindow && GetWindowThreadProcessId(launchWindow, &pid) &&
+                        pid == launchPid && IsWindowVisible(launchWindow) && !IsIconic(launchWindow))
+                        SetForegroundWindow(launchWindow);
+                    DestroyWindow(w);
+                }
                 return 0;
             }
             mode = mode == Mode::position && !parts.empty() ? Mode::part : Mode::window;
@@ -780,6 +884,32 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM key, LPARAM lp) {
         if (key == VK_RETURN && enterPressedHere) {
             enterPressedHere = false;
             if (dropping || targets.empty()) return 0;
+            if (taskMode) {
+                HWND target = targets[selected];
+                DWORD pid = 0;
+                if (target != enterTarget || !taskCandidate(target) ||
+                    !GetWindowThreadProcessId(target, &pid) || pid != enterPid) {
+                    refresh();
+                    notice = L"Window changed. Select it again.";
+                } else {
+                    if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
+                    HWND popup = GetLastActivePopup(target);
+                    HWND activate = popup && IsWindowVisible(popup) && IsWindowEnabled(popup) ? popup : target;
+                    for (int attempt = 0; attempt < 5; ++attempt) {
+                        SetForegroundWindow(activate);
+                        if (GetForegroundWindow() == activate && !IsIconic(target)) {
+                            exitCode = exitSent;
+                            DestroyWindow(w);
+                            return 0;
+                        }
+                        Sleep(10);
+                    }
+                    SetForegroundWindow(w);
+                    notice = L"Could not activate this window.";
+                }
+                InvalidateRect(w, nullptr, FALSE);
+                return 0;
+            }
             KillTimer(w, focusTimer);
             dropping = true;
             preview.hide();
@@ -800,7 +930,10 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM key, LPARAM lp) {
                 error = deliver(target, at, mode == Mode::part ? parts[partIndex] : nullptr);
                 if (locked) LockSetForegroundWindow(LSFW_UNLOCK);
             }
-            if (error.empty()) DestroyWindow(w);
+            if (error.empty()) {
+                exitCode = exitSent;
+                DestroyWindow(w);
+            }
             else {
                 notice = error;
                 if (!candidate(target)) { mode = Mode::window; parts.clear(); refresh(); }
@@ -818,32 +951,92 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM key, LPARAM lp) {
             dropping = false;
         }
         return 0;
-    case WM_DESTROY: preview.destroy(); PostQuitMessage(0); return 0;
+    case WM_DESTROY: preview.destroy(); PostQuitMessage(exitCode); return 0;
     }
     return DefWindowProcW(w, msg, key, lp);
 }
 }
 
-int wmain(int argc, wchar_t* argv[]) {
-    if (argc < 2) {
-        return std::wprintf(L"kbddnd %ls\nUsage: kbddnd.exe PATH [PATH ...]\n", version) < 0 ? 1 : 0;
+// Reads a path list: one path per line, UTF-16LE (with BOM), UTF-8 (BOM optional)
+// or the ANSI code page. Blank lines are skipped and surrounding quotes removed.
+static bool readPathList(const std::wstring& source, std::vector<std::wstring>& out, std::wstring& error) {
+    const bool fromStdin = source == L"-";
+    const std::wstring name = fromStdin ? std::wstring(L"(standard input)") : source;
+    HANDLE file = fromStdin ? GetStdHandle(STD_INPUT_HANDLE)
+        : CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!file || file == INVALID_HANDLE_VALUE) {
+        error = L"Could not open the path list.\n" + name;
+        return false;
     }
-    FreeConsole();
-    HINSTANCE instance = GetModuleHandleW(nullptr);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    std::string bytes;
+    std::vector<char> buffer(65536);
+    bool ok = true;
+    for (;;) {
+        DWORD read = 0;
+        if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr)) {
+            ok = GetLastError() == ERROR_BROKEN_PIPE; // The pipe writer closed: end of input.
+            break;
+        }
+        if (!read) break;
+        bytes.append(buffer.data(), read);
+    }
+    if (!fromStdin) CloseHandle(file);
+    if (!ok) {
+        error = L"Could not read the path list.\n" + name;
+        return false;
+    }
+    std::wstring text;
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF &&
+        static_cast<unsigned char>(bytes[1]) == 0xFE) {
+        text.resize((bytes.size() - 2) / sizeof(wchar_t));
+        std::memcpy(text.data(), bytes.data() + 2, text.size() * sizeof(wchar_t));
+    } else {
+        size_t skip = bytes.size() >= 3 && bytes.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+        const char* data = bytes.data() + skip;
+        const int length = static_cast<int>(bytes.size() - skip);
+        UINT page = CP_UTF8;
+        int size = length ? MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, data, length, nullptr, 0) : 0;
+        if (length && !size) {
+            page = CP_ACP;
+            size = MultiByteToWideChar(page, 0, data, length, nullptr, 0);
+        }
+        text.resize(static_cast<size_t>(size));
+        if (size) MultiByteToWideChar(page, 0, data, length, text.data(), size);
+    }
+    for (size_t pos = 0; pos < text.size();) {
+        size_t end = text.find(L'\n', pos);
+        if (end == std::wstring::npos) end = text.size();
+        std::wstring line = text.substr(pos, end - pos);
+        pos = end + 1;
+        const size_t first = line.find_first_not_of(L" \t\r");
+        if (first == std::wstring::npos) continue;
+        line = line.substr(first, line.find_last_not_of(L" \t\r") - first + 1);
+        if (line.size() >= 2 && line.front() == L'"' && line.back() == L'"') line = line.substr(1, line.size() - 2);
+        if (!line.empty()) out.push_back(line);
+    }
+    return true;
+}
+
+static bool prepareDrop(const std::vector<std::wstring>& inputs, const std::vector<std::wstring>& lists) {
     std::wstring error;
-    for (int i = 1; i < argc; ++i) {
+    std::vector<std::wstring> requested = inputs;
+    for (const auto& list : lists)
+        if (!readPathList(list, requested, error)) break;
+    if (error.empty() && requested.empty()) error = L"No paths to send.";
+    for (const auto& value : requested) {
+        if (!error.empty()) break;
         std::error_code ec;
-        auto path = std::filesystem::absolute(argv[i], ec);
+        auto path = std::filesystem::absolute(value, ec);
         if (ec || !std::filesystem::exists(path, ec)) {
-            error = std::wstring(L"Path unavailable.\n") + argv[i];
+            error = L"Path unavailable.\n" + value;
             break;
         }
         paths.push_back(path.wstring());
     }
     if (!error.empty()) {
         MessageBoxW(nullptr, error.c_str(), title, MB_ICONINFORMATION);
-        return 1;
+        return false;
     }
     std::wstring items;
     size_t directories = 0;
@@ -865,7 +1058,48 @@ int wmain(int argc, wchar_t* argv[]) {
     if (directories && files) fileSummary += L", ";
     if (files) fileSummary += std::to_wstring(files) + (files == 1 ? L" file" : L" files");
     fileSummary += L")  " + items;
-    if (FAILED(OleInitialize(nullptr))) return 1;
+    return true;
+}
+
+int wmain(int argc, wchar_t* argv[]) {
+    std::vector<std::wstring> inputs, lists;
+    bool listMissing = false;
+    for (int i = 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], L"/task") == 0) taskMode = true;
+        else if (_wcsnicmp(argv[i], L"/list:", 6) == 0) {
+            lists.push_back(argv[i] + 6);
+            if (lists.back().empty()) listMissing = true;
+        } else inputs.push_back(argv[i]);
+    }
+    if (argc < 2 || (taskMode && argc != 2) || listMissing) {
+        int written = std::fwprintf(argc < 2 ? stdout : stderr,
+            L"kbddnd %ls\n"
+            L"Usage: kbddnd.exe PATH [PATH ...]\n"
+            L"       kbddnd.exe /list:FILE [PATH ...]   one path per line; /list:- reads standard input\n"
+            L"       kbddnd.exe /task\n"
+            L"Exit code: 0 sent or switched, 1 error, 2 canceled\n", version);
+        return argc < 2 && written >= 0 ? exitSent : exitError;
+    }
+    launchWindow = GetForegroundWindow();
+    // A launcher without CREATE_NO_WINDOW gives us a fresh console that takes the
+    // foreground. The launcher is then the next application window below it.
+    DWORD consoleProcesses[2]{};
+    if (HWND console = GetConsoleWindow();
+        launchWindow && launchWindow == console && GetConsoleProcessList(consoleProcesses, 2) == 1) {
+        launchWindow = nullptr;
+        for (HWND w = GetWindow(console, GW_HWNDNEXT); w; w = GetWindow(w, GW_HWNDNEXT))
+            if (taskCandidate(w) && !IsIconic(w)) { launchWindow = w; break; }
+    }
+    if (launchWindow) GetWindowThreadProcessId(launchWindow, &launchPid);
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // Read standard input before FreeConsole detaches it.
+    const bool prepared = taskMode || prepareDrop(inputs, lists);
+    FreeConsole();
+    if (!prepared) return exitError;
+    if (FAILED(OleInitialize(nullptr))) return exitError;
+    if (taskMode)
+        CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&virtualDesktops));
     WNDCLASSW cls{};
     cls.hInstance = instance;
     cls.lpfnWndProc = procedure;
@@ -876,15 +1110,22 @@ int wmain(int argc, wchar_t* argv[]) {
             cls.lpszClassName, title, WS_POPUP, GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN), nullptr, nullptr, instance, nullptr);
-    int result = 1;
+    int result = exitError;
     if (overlay && SetLayeredWindowAttributes(overlay, transparentColor, 220, LWA_COLORKEY | LWA_ALPHA)) {
         RECT desktop{};
         GetWindowRect(overlay, &desktop);
         preview.initialize(instance, desktop);
         refresh();
+        if (!targets.empty()) {
+            HWND owner = GetAncestor(launchWindow, GA_ROOTOWNER);
+            auto start = std::find(targets.begin(), targets.end(), launchWindow);
+            if (start == targets.end()) start = std::find(targets.begin(), targets.end(), owner);
+            if (start != targets.end()) selected = (static_cast<size_t>(start - targets.begin()) + 1) % targets.size();
+        }
         ShowWindow(overlay, SW_SHOW);
         SetForegroundWindow(overlay);
         SetTimer(overlay, previewTimer, 150, nullptr);
+        if (taskMode) SetTimer(overlay, taskListTimer, 1000, nullptr);
         windowSearch.initialize();
         MSG msg{};
         WPARAM dismissedWith = 0;
@@ -908,8 +1149,9 @@ int wmain(int argc, wchar_t* argv[]) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        result = status < 0 ? 1 : static_cast<int>(msg.wParam);
+        result = status < 0 ? exitError : static_cast<int>(msg.wParam);
     }
+    virtualDesktops.Reset();
     OleUninitialize();
     return result;
 }
