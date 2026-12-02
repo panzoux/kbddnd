@@ -26,6 +26,7 @@
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "dwmapi")
 #pragma comment(lib, "uuid")
+#pragma comment(lib, "advapi32")
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -292,9 +293,15 @@ public:
         auto result = query(engine, reinterpret_cast<const unsigned char*>(roman.c_str()));
         if (!result) return;
         auto bytes = reinterpret_cast<const char*>(result);
-        int size = MultiByteToWideChar(932, 0, bytes, -1, nullptr, 0);
+        // The dictionary is UTF-8; an older CP932 dictionary is still accepted.
+        UINT page = CP_UTF8;
+        int size = MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, bytes, -1, nullptr, 0);
+        if (!size) {
+            page = 932;
+            size = MultiByteToWideChar(page, 0, bytes, -1, nullptr, 0);
+        }
         std::wstring expanded(size, 0);
-        if (size > 1 && MultiByteToWideChar(932, 0, bytes, -1, expanded.data(), size)) {
+        if (size > 1 && MultiByteToWideChar(page, 0, bytes, -1, expanded.data(), size)) {
             UErrorCode status = U_ZERO_ERROR;
             pattern = uregex_open(reinterpret_cast<const UChar*>(expanded.data()), size-1,
                                   UREGEX_CASE_INSENSITIVE, nullptr, &status);
@@ -413,6 +420,8 @@ void refresh() {
     selected = pos == targets.end() ? 0 : static_cast<size_t>(pos - targets.begin());
 }
 
+bool needsElevation(HWND w);
+
 void paint(HWND w) {
     if (!dropping) preview.update(targets.empty() ? nullptr : targets[selected]);
     PAINTSTRUCT ps{};
@@ -493,6 +502,7 @@ void paint(HWND w) {
             guide = L"Keys: Arrow keys move    Ctrl fast    Shift 1px    Enter drop    Shift+Tab/Esc back";
         }
     }
+    if (!taskMode && !targets.empty() && needsElevation(targets[selected])) label += L"  [Admin]";
     SetWindowTextW(w, (badge + L" — " + label).c_str());
     MONITORINFO mi{sizeof(MONITORINFO), {}, {}, 0};
     GetMonitorInfoW(MonitorFromWindow(targets.empty() ? nullptr : targets[selected],
@@ -707,6 +717,94 @@ std::wstring deliver(HWND target, POINT center, HWND expectedPart) {
         SetCursorPos(saved.x, saved.y);
     if (hr == DRAGDROP_S_DROP && (effect & DROPEFFECT_COPY)) return {};
     return L"Drop declined or canceled. Select another position or try again.";
+}
+
+// UIPI blocks both WM_DROPFILES and OLE drops into a process with a higher
+// integrity level. Such drops are handed to an elevated copy of kbddnd.
+constexpr DWORD unknownIntegrity = MAXDWORD;
+DWORD selfIntegrity = 0;
+
+DWORD processIntegrity(DWORD pid) {
+    const bool self = pid == GetCurrentProcessId();
+    HANDLE process = self ? GetCurrentProcess() : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return unknownIntegrity;
+    DWORD level = unknownIntegrity;
+    HANDLE token = nullptr;
+    if (OpenProcessToken(process, TOKEN_QUERY, &token)) {
+        DWORD size = 0;
+        GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &size);
+        std::vector<BYTE> buffer(size);
+        if (size && GetTokenInformation(token, TokenIntegrityLevel, buffer.data(), size, &size)) {
+            PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buffer.data())->Label.Sid;
+            level = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
+        }
+        CloseHandle(token);
+    }
+    if (!self) CloseHandle(process);
+    return level;
+}
+
+// A token we cannot open is treated as higher: that is how elevated processes appear.
+bool needsElevation(HWND w) {
+    DWORD pid = 0;
+    return selfIntegrity < SECURITY_MANDATORY_HIGH_RID && GetWindowThreadProcessId(w, &pid) &&
+           processIntegrity(pid) > selfIntegrity;
+}
+
+std::wstring deliverElevated(HWND target, POINT center, HWND expectedPart) {
+    wchar_t folder[MAX_PATH + 1]{}, list[MAX_PATH]{}, exe[32768]{};
+    if (!GetTempPathW(ARRAYSIZE(folder), folder) || !GetTempFileNameW(folder, L"kdd", 0, list) ||
+        !GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe)))
+        return L"Could not prepare the administrator drop.";
+    const std::wstring result = std::wstring(list) + L".result";
+    std::wstring text = L"\xFEFF";
+    for (const auto& path : paths) text += path + L"\r\n";
+    HANDLE file = CreateFileW(list, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    DWORD written = 0;
+    const DWORD bytes = static_cast<DWORD>(text.size() * sizeof(wchar_t));
+    const bool saved = file != INVALID_HANDLE_VALUE && WriteFile(file, text.data(), bytes, &written, nullptr) &&
+                       written == bytes;
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    std::wstring error;
+    if (!saved) error = L"Could not prepare the administrator drop.";
+    else {
+        const std::wstring parameters = L"/deliver:" +
+            std::to_wstring(reinterpret_cast<uintptr_t>(target)) + L":" + std::to_wstring(center.x) + L":" +
+            std::to_wstring(center.y) + L":" + std::to_wstring(reinterpret_cast<uintptr_t>(expectedPart)) + L":" +
+            std::to_wstring(GetCurrentProcessId()) + L" \"/list:" + list + L"\" \"/result:" + result + L"\"";
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.hwnd = overlay;
+        info.lpVerb = L"runas";
+        info.lpFile = exe;
+        info.lpParameters = parameters.c_str();
+        info.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&info))
+            error = GetLastError() == ERROR_CANCELLED ? L"Administrator permission was not granted."
+                                                      : L"Could not start the administrator drop.";
+        else if (!info.hProcess) error = L"Could not start the administrator drop.";
+        else {
+            DWORD code = exitError;
+            if (WaitForSingleObject(info.hProcess, 60000) != WAIT_OBJECT_0 || !GetExitCodeProcess(info.hProcess, &code))
+                error = L"The administrator drop did not finish.";
+            else if (code != exitSent) {
+                error = L"The administrator drop failed.";
+                HANDLE in = CreateFileW(result.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (in != INVALID_HANDLE_VALUE) {
+                    wchar_t message[512]{};
+                    DWORD read = 0;
+                    if (ReadFile(in, message, sizeof(message) - sizeof(wchar_t), &read, nullptr) && read)
+                        error = std::wstring(message, read / sizeof(wchar_t));
+                    CloseHandle(in);
+                }
+            }
+            CloseHandle(info.hProcess);
+        }
+    }
+    DeleteFileW(list);
+    DeleteFileW(result.c_str());
+    return error;
 }
 
 // Explorer can activate the taskbar during a drag or just after OLE unwinds.
@@ -927,7 +1025,8 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM key, LPARAM lp) {
                 // reports rejection. Keep the foreground during this keyboard drag.
                 bool locked = isTaskbar(target) && GetForegroundWindow() == w &&
                               LockSetForegroundWindow(LSFW_LOCK);
-                error = deliver(target, at, mode == Mode::part ? parts[partIndex] : nullptr);
+                HWND part = mode == Mode::part ? parts[partIndex] : nullptr;
+                error = needsElevation(target) ? deliverElevated(target, at, part) : deliver(target, at, part);
                 if (locked) LockSetForegroundWindow(LSFW_UNLOCK);
             }
             if (error.empty()) {
@@ -1064,8 +1163,13 @@ static bool prepareDrop(const std::vector<std::wstring>& inputs, const std::vect
 int wmain(int argc, wchar_t* argv[]) {
     std::vector<std::wstring> inputs, lists;
     bool listMissing = false;
+    // Internal: /deliver:TARGET:X:Y:PART:PID /list:FILE /result:FILE, run elevated by deliverElevated.
+    const wchar_t* deliverSpec = nullptr;
+    std::wstring resultPath;
     for (int i = 1; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"/task") == 0) taskMode = true;
+        else if (_wcsnicmp(argv[i], L"/deliver:", 9) == 0) deliverSpec = argv[i] + 9;
+        else if (_wcsnicmp(argv[i], L"/result:", 8) == 0) resultPath = argv[i] + 8;
         else if (_wcsnicmp(argv[i], L"/list:", 6) == 0) {
             lists.push_back(argv[i] + 6);
             if (lists.back().empty()) listMissing = true;
@@ -1093,6 +1197,34 @@ int wmain(int argc, wchar_t* argv[]) {
     if (launchWindow) GetWindowThreadProcessId(launchWindow, &launchPid);
     HINSTANCE instance = GetModuleHandleW(nullptr);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    selfIntegrity = processIntegrity(GetCurrentProcessId());
+    if (deliverSpec) {
+        unsigned long long target = 0, part = 0;
+        unsigned long parent = 0;
+        POINT at{};
+        const bool parsed = !taskMode && swscanf_s(deliverSpec, L"%llu:%ld:%ld:%llu:%lu",
+                                                   &target, &at.x, &at.y, &part, &parent) == 5;
+        const bool prepared = parsed && prepareDrop(inputs, lists);
+        FreeConsole();
+        if (!prepared) return exitError;
+        if (FAILED(OleInitialize(nullptr))) return exitError;
+        HWND window = reinterpret_cast<HWND>(static_cast<uintptr_t>(target));
+        std::wstring error = IsWindow(window)
+            ? deliver(window, at, reinterpret_cast<HWND>(static_cast<uintptr_t>(part)))
+            : L"Target window closed. Select it again.";
+        OleUninitialize();
+        if (!error.empty() && !resultPath.empty()) {
+            HANDLE out = CreateFileW(resultPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            DWORD written = 0;
+            if (out != INVALID_HANDLE_VALUE) {
+                WriteFile(out, error.data(), static_cast<DWORD>(error.size() * sizeof(wchar_t)), &written, nullptr);
+                CloseHandle(out);
+            }
+        }
+        // Let the selector take the foreground back if the drop was refused.
+        if (parent) AllowSetForegroundWindow(parent);
+        return error.empty() ? exitSent : exitError;
+    }
     // Read standard input before FreeConsole detaches it.
     const bool prepared = taskMode || prepareDrop(inputs, lists);
     FreeConsole();

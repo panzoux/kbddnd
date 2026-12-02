@@ -66,7 +66,7 @@ dir /b /s *.png | kbddnd.exe /list:-
 
 `settei` のように読みをローマ字で入力して「設定」を探したい場合は、C/Migemoを導入してください。
 
-64ビット版では、C/Migemoの `migemo.dll` を `kbddnd.exe` の隣に置き、CP932版の辞書と変換表を `dict\` に置きます。以下のPowerShellコマンドを実行ファイルのあるフォルダーで実行してください。使用するのはC/MigemoプロジェクトのWindows x64向け20110227版です。[C/Migemo公式サイト](https://www.kaoriya.net/software/cmigemo/)
+64ビット版では、C/Migemoの `migemo.dll` を `kbddnd.exe` の隣に置き、UTF-8版の辞書と変換表を `dict\` に置きます（従来のCP932版も、置き換えずにそのまま使えます）。以下のPowerShellコマンドを実行ファイルのあるフォルダーで実行してください。使用するのはC/MigemoプロジェクトのWindows x64向け20110227版です。[C/Migemo公式サイト](https://www.kaoriya.net/software/cmigemo/)
 
 ```powershell
 $work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
@@ -80,7 +80,7 @@ Expand-Archive -LiteralPath $zip -DestinationPath $work.FullName -ErrorAction St
 $src = Join-Path $work.FullName 'cmigemo-default-win64'
 Copy-Item -LiteralPath (Join-Path $src 'migemo.dll') -Destination . -ErrorAction Stop
 New-Item -ItemType Directory -Force -Path .\dict | Out-Null
-Copy-Item -Path (Join-Path $src 'dict\cp932\*') -Destination .\dict -ErrorAction Stop
+Copy-Item -Path (Join-Path $src 'dict\utf-8\*') -Destination .\dict -ErrorAction Stop
 ```
 
 配置後にkbddndを起動し、タイトルに「設定」を含むウィンドウが `settei` で見つかれば導入完了です。32ビットビルドにはWin32版のDLLを `migemo32.dll` という名前で配置します。
@@ -107,6 +107,14 @@ Copy-Item -Path (Join-Path $src 'dict\cp932\*') -Destination .\dict -ErrorAction
 ライブプレビューには Windows のデスクトップ ウィンドウ マネージャー（DWM）を使用します。プレビューに `explorer.exe` の起動は不要です。候補の切り替えや部品・位置の選択中も、実際のウィンドウの重なり順は保たれます。Enterで送信を確定したとき、送信位置が別のウィンドウに隠れていれば対象を手前に出して位置を再確認します。
 
 独自描画のアプリでは、ドロップ可能な領域が部品候補に現れない場合があります。その場合は位置選択で十字を受付領域に合わせてください。送信には `WM_DROPFILES` またはOLEのコピー操作を使います。OLEで拒否された場合は、オーバーレイで位置を選び直せます。
+
+### 管理者として実行中のウィンドウへの送信
+
+Windowsは、通常の権限のプロセスから管理者として実行中のウィンドウへのドロップを、`WM_DROPFILES`・OLEのどちらも拒否します（UIPI）。kbddndは対象のプロセスの整合性レベルを調べ、kbddndより高い対象には中央の表示に `[Admin]` を付けます。整合性レベルを取得できない対象も高いものとして扱います。
+
+`[Admin]` の対象でEnterを押すと、UACの確認が表示されます。許可すると管理者として起動した kbddnd が送信だけを行い、結果は通常どおり終了コードに反映されます。許可しなかった場合や送信を拒否された場合は、オーバーレイに戻って選び直せます。
+
+kbddnd自身が管理者として実行中のときは、通常の権限のウィンドウにも `WM_DROPFILES`・OLEのどちらでもそのまま送信できます。UACの確認は表示されません。
 
 ## 改版履歴
 
