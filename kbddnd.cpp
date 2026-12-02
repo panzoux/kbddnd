@@ -31,7 +31,7 @@
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr COLORREF transparentColor = RGB(255, 0, 255);
-constexpr wchar_t version[] = L"0.6.0";
+constexpr wchar_t version[] = L"0.7.0";
 bool helpVisible = false;
 constexpr wchar_t title[] = L"kbddnd";
 std::vector<std::wstring> paths;
